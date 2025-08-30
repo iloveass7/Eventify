@@ -4,7 +4,8 @@ import Event from "../Schema/eventSchema.js";
 import { uploadToCloudinary } from "../Utils/cloudinary.js";
 import PDFDocument from "pdfkit";
 import { deleteFromCloudinary } from "../Utils/cloudinary.js";
-
+import fetch from "node-fetch";
+import User from "../Schema/userSchema.js";
 
 function normalizeTagsInput(raw) {
   if (raw == null) return [];
@@ -50,6 +51,160 @@ function normalizeTagsInput(raw) {
   }
   return out;
 }
+
+const normalize = (arr) =>
+  Array.from(
+    new Set(
+      (Array.isArray(arr) ? arr : [])
+        .map((s) => String(s || "").trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+
+
+async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypothesisTemplate }) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(
+      "https://api-inference.huggingface.co/models/facebook/bart-large-mnli",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          inputs: text,
+          parameters: {
+            candidate_labels: labels,
+            multi_label: true,
+            // make intent explicit for the classifier
+            ...(hypothesisTemplate ? { hypothesis_template: hypothesisTemplate } : {}),
+          },
+        }),
+        signal: ctrl.signal,
+      }
+    );
+
+    const data = await res.json();
+    if (!res.ok) {
+      const msg = data?.error || data?.message || `HF error ${res.status} ${res.statusText}`;
+      throw new Error(msg);
+    }
+
+    const out = {};
+    if (Array.isArray(data?.labels) && Array.isArray(data?.scores)) {
+      data.labels.forEach((label, i) => {
+        out[String(label).toLowerCase()] = Number(data.scores[i] || 0);
+      });
+    }
+    return out;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+export const recommendEventsZeroShot = catchAsyncError(async (req, res, next) => {
+  const HF_KEY = process.env.HUGGINGFACE_API_KEY;
+  const mode = (req.body?.mode || "hybrid").toLowerCase(); // "tags-only" | "hybrid" | "mnli-only"
+
+  if ((mode === "hybrid" || mode === "mnli-only") && !HF_KEY) {
+    return next(new ErrorHandler("HUGGINGFACE_API_KEY not configured on the server.", 500));
+  }
+
+  const rawEvents = Array.isArray(req.body?.events) ? req.body.events : [];
+  const prefs = normalize(req.body?.preferences);
+  const topK = Math.min(Number(req.body?.topK || 6), 24);
+
+  if (!rawEvents.length) {
+    return res.status(200).json({ success: true, recommendations: [] });
+  }
+
+  // If no preferences, just return earliest upcoming (fallback)
+  if (!prefs.length) {
+    const sorted = rawEvents
+      .slice()
+      .sort((a, b) => new Date(a.startTime) - new Date(b.startTime))
+      .slice(0, topK);
+    return res.status(200).json({
+      success: true,
+      recommendations: sorted.map((e) => ({ ...e, score: 0, labelScores: {}, _overlap: 0 })),
+    });
+  }
+
+  const prefSet = new Set(prefs);
+  const results = [];
+
+  for (const e of rawEvents) {
+    const eventTags = normalize(e?.tags);
+    const overlap = eventTags.filter((t) => prefSet.has(t));
+    const overlapCount = overlap.length;
+
+    // --- 1) TAGS-ONLY scoring (strict, deterministic) ---
+    if (mode === "tags-only" || (mode === "hybrid" && overlapCount > 0)) {
+      // score: 1.0 if any overlap, tiny tie-breaker by count
+      const score = overlapCount > 0 ? 1 + Math.min(0.2, overlapCount * 0.05) : 0;
+      const labelScores = Object.fromEntries(
+        prefs.map((p) => [p, overlap.includes(p) ? 1 : 0])
+      );
+
+      results.push({
+        ...e,
+        score,
+        labelScores,
+        _overlap: overlapCount,
+        matchedTags: overlap,
+        _finalScore: score, // for your UI logs
+      });
+      continue;
+    }
+
+    // --- 2) MNLI scoring (fallback or mnli-only) ---
+    if (mode === "hybrid" || mode === "mnli-only") {
+      // You can choose to send ONLY tags, or title+desc. If tags exist, this keeps it “about tags”.
+      // If you want more discovery, add name/description too.
+      const tagsText = eventTags.length ? `Tags: ${eventTags.join(", ")}` : "";
+      const text =
+        tagsText ||
+        [e?.name || "", e?.description || ""].join(". ").trim() ||
+        "Event";
+
+      const labelScores = await zeroShotClassify({
+        text,
+        labels: prefs,
+        apiKey: HF_KEY,
+        hypothesisTemplate: "This event is about {}.",
+      });
+
+      const mnliScore = Math.max(0, ...Object.values(labelScores));
+      results.push({
+        ...e,
+        score: mnliScore,
+        labelScores,
+        _overlap: 0,
+        matchedTags: [],
+        _finalScore: mnliScore, // for your UI logs
+      });
+      continue;
+    }
+
+    // safety net (shouldn't reach here)
+    results.push({ ...e, score: 0, labelScores: {}, _overlap: 0, matchedTags: [], _finalScore: 0 });
+  }
+
+  // Rank: exact tag matches first, then score, then earliest start
+  results.sort(
+    (a, b) =>
+      (b._overlap - a._overlap) ||
+      (b.score - a.score) ||
+      (new Date(a.startTime) - new Date(b.startTime))
+  );
+
+  const recommendations = results.slice(0, topK);
+  res.status(200).json({ success: true, recommendations });
+});
 
 
 export const viewAllEvents = catchAsyncError(async (req, res, next) => {

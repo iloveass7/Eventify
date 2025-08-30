@@ -1,5 +1,5 @@
 // src/components/UpcomingEvents.jsx
-// Fixed Authentication Issues + Admin guard + no zoom hovers
+// Fixed Authentication Issues + Admin guard + no zoom hovers + mobile carousel fix
 import React, { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
@@ -21,6 +21,16 @@ const UpcomingEvents = ({ isDarkMode }) => {
   const [currentUser, setCurrentUser] = useState(null);
   const [registering, setRegistering] = useState({});
   const navigate = useNavigate();
+
+  // --- responsive flag: md+ uses sliding track, <md renders one slide at a time ---
+  const mq = typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)") : null;
+  const [isMdUp, setIsMdUp] = useState(mq ? mq.matches : true);
+  useEffect(() => {
+    if (!mq) return;
+    const handler = (e) => setIsMdUp(e.matches);
+    mq.addEventListener?.("change", handler);
+    return () => mq.removeEventListener?.("change", handler);
+  }, []);
 
   // Helpers
   const parseJSONSafe = (str) => {
@@ -242,7 +252,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
           )
         );
 
-        // NEW: also add this event's tags to user preferences
+        // Also add this event's tags to user preferences
         const evObj = events.find((e) => e._id === eventId);
         if (evObj) {
           await addEventTagsToUserPrefs(evObj);
@@ -321,6 +331,246 @@ const UpcomingEvents = ({ isDarkMode }) => {
     );
   }
 
+  // --- slide renderer (used in both mobile and desktop modes) ---
+  const renderSlide = (event) => {
+    const registered = isUserRegistered(event);
+    const registrationClosed =
+      new Date() > new Date(event.registrationDeadline);
+    const isFull =
+      typeof event.maxAttendees === "number" &&
+      event.attendees.length >= event.maxAttendees;
+
+    return (
+      <div
+        key={event._id}
+        className={`${
+          isMdUp ? "min-w-full md:h-full" : "w-full"
+        } h-auto flex flex-col md:flex-row relative md:overflow-hidden overflow-visible transition-colors duration-500 ${
+          isDarkMode ? "bg-gray-800" : "bg-white"
+        }`}
+      >
+        {/* Image */}
+        <div className="relative w-full md:w-2/5 h-48 md:h-full">
+          <img
+            src={
+              event.image ||
+              "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=800&h=600&fit=crop"
+            }
+            alt={event.name}
+            className="h-full w-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
+
+          <div className="absolute bottom-4 right-4 text-white text-sm">
+            <span className="opacity-90">
+              by {event.organizer?.name || "Unknown"}
+            </span>
+          </div>
+        </div>
+
+        {/* Content */}
+        <div
+          className={`p-6 flex flex-col justify-between h-full w-full md:w-3/5 transition-colors duration-500 ${
+            isDarkMode
+              ? "bg-gradient-to-br from-gray-800 to-gray-700"
+              : "bg-gradient-to-br from-white to-purple-50"
+          }`}
+        >
+          <div className="flex-1 overflow-hidden ">
+            <div className="mb-4">
+              <h3
+                className={`text-3xl font-bold leading-tight transition-colors duration-500 ${
+                  isDarkMode ? "text-gray-100" : "text-gray-900"
+                }`}
+              >
+                {event.name}
+              </h3>
+            </div>
+
+            <p
+              className={`text-lg mb-14 leading-relaxed transition-colors duration-500 line-clamp-3 ${
+                isDarkMode ? "text-gray-300" : "text-gray-600"
+              }`}
+            >
+              {event.description}
+            </p>
+
+            {/* Details */}
+            <div className="grid grid-cols-1 text-lg sm:grid-cols-2 gap-4 mb-5">
+              <div
+                className={`flex items-center gap-3 p-3 rounded-xl shadow-sm transition-colors duration-500 ${
+                  isDarkMode ? "bg-gray-700" : "bg-white"
+                }`}
+              >
+                <Calendar className="w-5 h-5 text-purple-600" />
+                <div>
+                  <div
+                    className={`text-sm font-medium transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-400" : "text-gray-500"
+                    }`}
+                  >
+                    Date
+                  </div>
+                  <div
+                    className={`font-bold text-sm transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-200" : "text-gray-900"
+                    }`}
+                  >
+                    {formatDate(event.startTime)}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className={`flex items-center gap-3 p-3 rounded-xl shadow-sm transition-colors duration-500 ${
+                  isDarkMode ? "bg-gray-700" : "bg-white"
+                }`}
+              >
+                <Clock className="w-5 h-5 text-purple-600" />
+                <div>
+                  <div
+                    className={`text-sm font-medium transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-400" : "text-gray-500"
+                    }`}
+                  >
+                    Time
+                  </div>
+                  <div
+                    className={`font-bold text-sm transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-200" : "text-gray-900"
+                    }`}
+                  >
+                    {formatTime(event.startTime)}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className={`flex items-center gap-3 p-3 rounded-xl shadow-sm sm:col-span-2 transition-colors duration-500 ${
+                  isDarkMode ? "bg-gray-700" : "bg-white"
+                }`}
+              >
+                <MapPin className="w-5 h-5 text-purple-600" />
+                <div>
+                  <div
+                    className={`text-sm font-medium transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-400" : "text-gray-500"
+                    }`}
+                  >
+                    Location
+                  </div>
+                  <div
+                    className={`font-bold text-sm transition-colors duration-500 ${
+                      isDarkMode ? "text-gray-200" : "text-gray-900"
+                    }`}
+                  >
+                    {event.venue}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Attendees */}
+            <div
+              className={`flex items-center gap-3 p-3 rounded-xl shadow-sm mb-5 transition-colors duration-500 ${
+                isDarkMode ? "bg-gray-700" : "bg-white"
+              }`}
+            >
+              <Users className="w-5 h-5 text-purple-600" />
+              <div>
+                <div
+                  className={`text-sm font-medium transition-colors duration-500 ${
+                    isDarkMode ? "text-gray-400" : "text-gray-500"
+                  }`}
+                >
+                  Attendees
+                </div>
+                <div
+                  className={`text-lg font-bold transition-colors duration-500 ${
+                    isDarkMode ? "text-gray-200" : "text-gray-900"
+                  }`}
+                >
+                  {event.attendees.length}
+                </div>
+              </div>
+            </div>
+
+            {/* Tags */}
+            <div className="flex flex-wrap gap-2 mb-5">
+              {normalizeTags(event.tags)?.slice(0, 3).map((tag, idx) => (
+                <span
+                  key={idx}
+                  className={`px-3 py-1 rounded-full text-sm font-medium transition-colors duration-300 ${
+                    isDarkMode
+                      ? "bg-purple-800 text-purple-200 hover:bg-purple-700"
+                      : "bg-purple-100 text-purple-700 hover:bg-purple-200"
+                  }`}
+                >
+                  {tag}
+                </span>
+              ))}
+              {normalizeTags(event.tags)?.length > 3 && (
+                <span
+                  className={`px-3 py-1 rounded-full text-sm font-medium ${
+                    isDarkMode
+                      ? "bg-gray-700 text-gray-300"
+                      : "bg-gray-100 text-gray-600"
+                  }`}
+                >
+                  +{normalizeTags(event.tags).length - 3} more
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Action */}
+          <div className="flex gap-4 mt-auto pt-4">
+            {isAdminish ? (
+              <div
+                className={`flex-1 px-6 py-3 rounded-2xl text-center font-semibold border ${
+                  isDarkMode
+                    ? "bg-red-900/50 text-red-200 border-red-700"
+                    : "bg-red-100 text-red-700 border-red-200"
+                }`}
+              >
+                Admins can’t register for events.
+              </div>
+            ) : registered ? (
+              <div className="flex items-center gap-3 bg-green-100 text-green-800 px-6 py-3 rounded-2xl flex-1 shadow-sm">
+                <CheckCircle className="w-5 h-5" />
+                <span className="font-semibold text-base">Registered</span>
+              </div>
+            ) : (
+              <button
+                onClick={() => handleRegister(event._id)}
+                disabled={
+                  registering[event._id] ||
+                  isFull ||
+                  registrationClosed
+                }
+                className={`px-8 py-3 rounded-2xl text-white text-lg font-semibold flex-1 transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isFull || registrationClosed
+                    ? isDarkMode
+                      ? "bg-gray-700"
+                      : "bg-gray-400"
+                    : "bg-purple-600 hover:bg-purple-700"
+                }`}
+              >
+                {registering[event._id]
+                  ? "Processing..."
+                  : isFull
+                  ? "Event Full"
+                  : registrationClosed
+                  ? "Registration Closed"
+                  : "Register Now!"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <section
       className={`px-4 sm:px-8 md:px-25 lg:px-27 pb-12 transition-colors duration-500 ${
@@ -344,7 +594,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
         </div>
       ) : (
         <div
-          className={`relative h-[600px] overflow-hidden rounded-2xl shadow-2xl transition-colors duration-500 ${
+          className={`relative md:h-[600px] h-auto md:overflow-hidden overflow-visible rounded-2xl shadow-2xl transition-colors duration-500 ${
             isDarkMode
               ? "bg-gradient-to-br from-gray-800 to-gray-700"
               : "bg-gradient-to-br from-purple-50 to-white"
@@ -376,247 +626,20 @@ const UpcomingEvents = ({ isDarkMode }) => {
           </button>
 
           {/* Slides */}
-          <div
-            className="h-full flex transition-transform duration-700 ease-in-out"
-            style={{ transform: `translateX(-${currentSlide * 100}%)` }}
-          >
-            {events.map((event) => {
-              const registered = isUserRegistered(event);
-              const registrationClosed =
-                new Date() > new Date(event.registrationDeadline);
-              const isFull =
-                typeof event.maxAttendees === "number" &&
-                event.attendees.length >= event.maxAttendees;
-
-              return (
-                <div
-                  key={event._id}
-                  className={`min-w-full h-full flex flex-col md:flex-row relative overflow-hidden transition-colors duration-500 ${
-                    isDarkMode ? "bg-gray-800" : "bg-white"
-                  }`}
-                >
-                  {/* Image */}
-                  <div className="relative w-full md:w-2/5 h-48 md:h-full">
-                    <img
-                      src={
-                        event.image ||
-                        "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=800&h=600&fit=crop"
-                      }
-                      alt={event.name}
-                      className="h-full w-full object-cover"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
-
-                    <div className="absolute bottom-4 right-4 text-white text-sm">
-                      <span className="opacity-90">
-                        by {event.organizer?.name || "Unknown"}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Content */}
-                  <div
-                    className={`p-6 flex flex-col justify-between h-full w-full md:w-3/5 transition-colors duration-500 ${
-                      isDarkMode
-                        ? "bg-gradient-to-br from-gray-800 to-gray-700"
-                        : "bg-gradient-to-br from-white to-purple-50"
-                    }`}
-                  >
-                    <div className="flex-1 overflow-hidden ">
-                      <div className="mb-4">
-                        <h3
-                          className={`text-3xl font-bold leading-tight transition-colors duration-500 ${
-                            isDarkMode ? "text-gray-100" : "text-gray-900"
-                          }`}
-                        >
-                          {event.name}
-                        </h3>
-                      </div>
-
-                      <p
-                        className={`text-lg mb-14 leading-relaxed transition-colors duration-500 line-clamp-3 ${
-                          isDarkMode ? "text-gray-300" : "text-gray-600"
-                        }`}
-                      >
-                        {event.description}
-                      </p>
-
-                      {/* Details */}
-                      <div className="grid grid-cols-1 text-lg sm:grid-cols-2 gap-4 mb-5">
-                        <div
-                          className={`flex items-center gap-3 p-3 rounded-xl shadow-sm transition-colors duration-500 ${
-                            isDarkMode ? "bg-gray-700" : "bg-white"
-                          }`}
-                        >
-                          <Calendar className="w-5 h-5 text-purple-600" />
-                          <div>
-                            <div
-                              className={`text-sm font-medium transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-400" : "text-gray-500"
-                              }`}
-                            >
-                              Date
-                            </div>
-                            <div
-                              className={`font-bold text-sm transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-200" : "text-gray-900"
-                              }`}
-                            >
-                              {formatDate(event.startTime)}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div
-                          className={`flex items-center gap-3 p-3 rounded-xl shadow-sm transition-colors duration-500 ${
-                            isDarkMode ? "bg-gray-700" : "bg-white"
-                          }`}
-                        >
-                          <Clock className="w-5 h-5 text-purple-600" />
-                          <div>
-                            <div
-                              className={`text-sm font-medium transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-400" : "text-gray-500"
-                              }`}
-                            >
-                              Time
-                            </div>
-                            <div
-                              className={`font-bold text-sm transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-200" : "text-gray-900"
-                              }`}
-                            >
-                              {formatTime(event.startTime)}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div
-                          className={`flex items-center gap-3 p-3 rounded-xl shadow-sm sm:col-span-2 transition-colors duration-500 ${
-                            isDarkMode ? "bg-gray-700" : "bg-white"
-                          }`}
-                        >
-                          <MapPin className="w-5 h-5 text-purple-600" />
-                          <div>
-                            <div
-                              className={`text-sm font-medium transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-400" : "text-gray-500"
-                              }`}
-                            >
-                              Location
-                            </div>
-                            <div
-                              className={`font-bold text-sm transition-colors duration-500 ${
-                                isDarkMode ? "text-gray-200" : "text-gray-900"
-                              }`}
-                            >
-                              {event.venue}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Attendees */}
-                      <div
-                        className={`flex items-center gap-3 p-3 rounded-xl shadow-sm mb-5 transition-colors duration-500 ${
-                          isDarkMode ? "bg-gray-700" : "bg-white"
-                        }`}
-                      >
-                        <Users className="w-5 h-5 text-purple-600" />
-                        <div>
-                          <div
-                            className={`text-sm font-medium transition-colors duration-500 ${
-                              isDarkMode ? "text-gray-400" : "text-gray-500"
-                            }`}
-                          >
-                            Attendees
-                          </div>
-                          <div
-                            className={`text-lg font-bold transition-colors duration-500 ${
-                              isDarkMode ? "text-gray-200" : "text-gray-900"
-                            }`}
-                          >
-                            {event.attendees.length}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Tags */}
-                      <div className="flex flex-wrap gap-2 mb-5">
-                        {normalizeTags(event.tags)?.slice(0, 3).map((tag, idx) => (
-                          <span
-                            key={idx}
-                            className={`px-3 py-1 rounded-full text-sm font-medium transition-colors duration-300 ${
-                              isDarkMode
-                                ? "bg-purple-800 text-purple-200 hover:bg-purple-700"
-                                : "bg-purple-100 text-purple-700 hover:bg-purple-200"
-                            }`}
-                          >
-                            {tag}
-                          </span>
-                        ))}
-                        {normalizeTags(event.tags)?.length > 3 && (
-                          <span
-                            className={`px-3 py-1 rounded-full text-sm font-medium ${
-                              isDarkMode
-                                ? "bg-gray-700 text-gray-300"
-                                : "bg-gray-100 text-gray-600"
-                            }`}
-                          >
-                            +{normalizeTags(event.tags).length - 3} more
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Action */}
-                    <div className="flex gap-4 mt-auto pt-4">
-                      {isAdminish ? (
-                        <div
-                          className={`flex-1 px-6 py-3 rounded-2xl text-center font-semibold border ${
-                            isDarkMode
-                              ? "bg-red-900/50 text-red-200 border-red-700"
-                              : "bg-red-100 text-red-700 border-red-200"
-                          }`}
-                        >
-                          Admins can’t register for events.
-                        </div>
-                      ) : registered ? (
-                        <div className="flex items-center gap-3 bg-green-100 text-green-800 px-6 py-3 rounded-2xl flex-1 shadow-sm">
-                          <CheckCircle className="w-5 h-5" />
-                          <span className="font-semibold text-base">Registered</span>
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => handleRegister(event._id)}
-                          disabled={
-                            registering[event._id] ||
-                            isFull ||
-                            registrationClosed
-                          }
-                          className={`px-8 py-3 rounded-2xl text-white text-lg font-semibold flex-1 transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed ${
-                            isFull || registrationClosed
-                              ? isDarkMode
-                                ? "bg-gray-700"
-                                : "bg-gray-400"
-                              : "bg-purple-600 hover:bg-purple-700"
-                          }`}
-                        >
-                          {registering[event._id]
-                            ? "Processing..."
-                            : isFull
-                            ? "Event Full"
-                            : registrationClosed
-                            ? "Registration Closed"
-                            : "Register Now!"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          {isMdUp ? (
+            // Desktop/tablet: sliding track
+            <div
+              className="md:h-full h-auto flex transition-transform duration-700 ease-in-out"
+              style={{ transform: `translateX(-${currentSlide * 100}%)` }}
+            >
+              {events.map((event) => renderSlide(event))}
+            </div>
+          ) : (
+            // Mobile: render only the current slide (no horizontal translate)
+            <div className="h-auto">
+              {events.length > 0 && renderSlide(events[currentSlide])}
+            </div>
+          )}
         </div>
       )}
     </section>

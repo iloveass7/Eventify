@@ -1,66 +1,84 @@
+// backend/Route/eventRoutes.js
 import express from "express";
 import {
+  // Events CRUD
   createEvent,
   viewEvent,
   viewAllEvents,
   editEvent,
   deleteEvent,
+
+  // Certificates / attendance
   generateCertificate,
-  getPastEvents,
-  getUpcomingEvents,
   markAttendance,
   unmarkAttendance,
   updateAttendance,
+
+  // Listings
+  getPastEvents,
+  getUpcomingEvents,
+
+  // Gallery
   listEventGallery,
   uploadEventPhotos,
   deleteEventPhoto,
-  getRecommendedEvents
+
+  // Recommendations
+  getRecommendedEvents,
+  recommendEventsZeroShot,
+
+  // Registration
+  registerForEvent,
+  unregisterFromEvent,
 } from "../Controller/eventController.js";
 import { isAuthenticated } from "../Middleware/auth.js";
 import { isAdmin } from "../Middleware/adminAuth.js";
 import upload from "../Middleware/multer.js";
-import {
-  registerForEvent,
-  unregisterFromEvent,
-} from "../Controller/eventController.js";
 
 const router = express.Router();
-router.route("/past").get(isAuthenticated, getPastEvents);
-router.route("/upcoming").get(getUpcomingEvents);
-router.route("/all").get(viewAllEvents);
-router.route("/:id").get(viewEvent);
-router
-  .route("/create")
-  .post(isAuthenticated, isAdmin, upload.single("image"), createEvent);
+
+/* -------- specific, non-:id routes first -------- */
+router.get("/past", isAuthenticated, getPastEvents);
+router.get("/upcoming", getUpcomingEvents);
+router.get("/all", viewAllEvents);
+
+// personalized recs (db-driven)
+router.get("/recommended", isAuthenticated, getRecommendedEvents);
+
+// Zero-shot recs (HF) 
+router.post("/recommend-zero-shot", recommendEventsZeroShot);
+
+// create must be before /:id only if you also had GET /create; here it’s POST so order is ok
+router.post("/create", isAuthenticated, isAdmin, upload.single("image"), createEvent);
+
+/* -------- routes that include :id -------- */
+router.get("/:id", viewEvent);
 router
   .route("/:id")
   .put(isAuthenticated, isAdmin, editEvent)
   .delete(isAuthenticated, isAdmin, deleteEvent);
 
-router.route("/:id/register").post(isAuthenticated, registerForEvent);
-router.route("/:id/unregister").post(isAuthenticated, unregisterFromEvent);
-router.route("/:id/certificate").get(isAuthenticated, generateCertificate);
+// registration
+router.post("/:id/register", isAuthenticated, registerForEvent);
+router.post("/:id/unregister", isAuthenticated, unregisterFromEvent);
 
-router
-  .route("/:id/mark-attendance")
-  .post(isAuthenticated, isAdmin, markAttendance);
-router
-  .route("/:id/unmark-attendance")
-  .post(isAuthenticated, isAdmin, unmarkAttendance);
+// certificate
+router.get("/:id/certificate", isAuthenticated, generateCertificate);
 
-router
-  .route("/:id/attendance")
-  .patch(isAuthenticated, isAdmin, updateAttendance);
+// attendance (admin only)
+router.post("/:id/mark-attendance", isAuthenticated, isAdmin, markAttendance);
+router.post("/:id/unmark-attendance", isAuthenticated, isAdmin, unmarkAttendance);
+router.patch("/:id/attendance", isAuthenticated, isAdmin, updateAttendance);
 
-// Gallery
-router.route("/:id/gallery").get(listEventGallery);
-router
-  .route("/:id/gallery")
-  .post(isAuthenticated, isAdmin, upload.array("photos", 20), uploadEventPhotos); // up to 20 photos
+// gallery
+router.get("/:id/gallery", listEventGallery);
+router.post(
+  "/:id/gallery",
+  isAuthenticated,
+  isAdmin,
+  upload.array("photos", 20),
+  uploadEventPhotos
+);
+router.delete("/:id/gallery/:photoId", isAuthenticated, isAdmin, deleteEventPhoto);
 
-router
-  .route("/:id/gallery/:photoId")
-  .delete(isAuthenticated, isAdmin, deleteEventPhoto);
-
-router.route("/recommended").get(isAuthenticated, getRecommendedEvents);
 export default router;
