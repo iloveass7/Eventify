@@ -107,7 +107,7 @@ async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypot
 }
 
 export const recommendEventsZeroShot = catchAsyncError(async (req, res, next) => {
-  const HF_KEY = process.env.HUGGINGFACE_API_KEY || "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";
+  const HF_KEY = process.env.HUGGINGFACE_API_KEY || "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";
   const mode = (req.body?.mode || "hybrid").toLowerCase(); // "tags-only" | "hybrid" | "mnli-only"
 
   if ((mode === "hybrid" || mode === "mnli-only") && !HF_KEY) {
