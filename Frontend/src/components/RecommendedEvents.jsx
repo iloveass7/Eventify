@@ -1,4 +1,11 @@
 // src/components/RecommendedEvents.jsx
+// Recommends upcoming + live events by taste only (score >= 0.90)
+// - Pulls /api/event/all, derives _isOngoing (LIVE), _isUpcoming, _isCompleted on client
+// - Sends only (upcoming OR live) AND NOT completed to /api/event/recommend-zero-shot
+// - Final gate: score >= MIN_FINAL_SCORE AND NOT completed
+// - Sort for display: LIVE first → score desc → start asc
+// - Console tables: pool, scored, final filtered (+ dropped reasons)
+
 import React, { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Calendar, MapPin, Users, Clock, Brain, Sparkles, CheckCircle } from "lucide-react";
@@ -8,6 +15,7 @@ import { useTheme } from "../components/ThemeContext";
 /* ---------------- helpers ---------------- */
 const DEBUG = true;
 const MIN_FINAL_SCORE = 0.90;
+const SKEW = 30 * 1000; // ±30s tolerance around "now" to avoid flicker
 
 function log(...args) { if (DEBUG) console.log(...args); }
 function group(title, cb, collapsed = false) {
@@ -16,6 +24,11 @@ function group(title, cb, collapsed = false) {
   try { cb(); } finally { console.groupEnd(); }
 }
 function safeParse(json) { try { return JSON.parse(json); } catch { return null; } }
+
+const ts = (v) => {
+  const t = new Date(v).getTime();
+  return Number.isFinite(t) ? t : 0;
+};
 
 function getPrefsFromLocalStorage() {
   const keys = ["auth_user", "user"];
@@ -64,39 +77,6 @@ const fmtDate = (d) =>
 const fmtTime = (d) =>
   d ? new Date(d).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }) : "—";
 
-/* Pretty score table in console: rows=events, columns=prefs + final tag/score */
-function printScoreMatrix(list, prefs) {
-  const prefCols = Array.from(new Set((prefs || []).map((p) => String(p).toLowerCase())));
-  const rows = list.map((e, i) => {
-    const labelScores = e?.labelScores || {};
-    const perPref = {};
-    let bestLabel = "-";
-    let bestScore = -Infinity;
-
-    prefCols.forEach((p) => {
-      const sc = Number(labelScores[p] || 0);
-      perPref[p] = sc.toFixed(4);
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestLabel = p;
-      }
-    });
-
-    const finalScore = Number((e._finalScore ?? e.score) || 0);
-    return {
-      rank: i + 1,
-      event: e.name || "Untitled",
-      ...perPref,
-      finalTag: bestLabel,
-      finalScore: finalScore.toFixed(4),
-    };
-  });
-
-  group("[RecommendedEvents] Score matrix (per-preference columns)", () => {
-    console.table(rows);
-  });
-}
-
 /* ---------------- component ---------------- */
 export default function RecommendedEvents() {
   const { isDarkMode } = useTheme();
@@ -104,22 +84,22 @@ export default function RecommendedEvents() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [upcomingEvents, setUpcomingEvents] = useState([]);
   const [prefs, setPrefs] = useState(() => getPrefsFromLocalStorage());
   const [currentUser, setCurrentUser] = useState(null);
   const [registering, setRegistering] = useState({});
   const [recommendations, setRecommendations] = useState([]);
-
   const [currentSlide, setCurrentSlide] = useState(0);
 
+  // react to preference updates broadcast from other components/pages
   useEffect(() => {
-    const onStorage = () => setPrefs(getPrefsFromLocalStorage());
     const onPrefsUpdated = () => setPrefs(getPrefsFromLocalStorage());
-    window.addEventListener("storage", onStorage);
+    window.addEventListener("storage", onPrefsUpdated);
     window.addEventListener("prefs-updated", onPrefsUpdated);
+    window.addEventListener("prefs:update", onPrefsUpdated);
     return () => {
-      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("storage", onPrefsUpdated);
       window.removeEventListener("prefs-updated", onPrefsUpdated);
+      window.removeEventListener("prefs:update", onPrefsUpdated);
     };
   }, []);
 
@@ -129,7 +109,7 @@ export default function RecommendedEvents() {
       setLoading(true);
       setError("");
       try {
-        // user
+        // user (optional)
         try {
           const ures = await fetch(`${API_BASE}/api/user/me`, { credentials: "include" });
           if (ures.ok) {
@@ -138,33 +118,84 @@ export default function RecommendedEvents() {
           }
         } catch {}
 
-        // upcoming events
-        const eres = await fetch(`${API_BASE}/api/event/upcoming`);
+        // 1) Fetch ALL events; derive LIVE + upcoming + completed locally
+        const eres = await fetch(`${API_BASE}/api/event/all`);
         const edata = await eres.json();
         if (!eres.ok || !edata?.success) {
           throw new Error(edata?.message || `Failed to fetch events (${eres.status})`);
         }
-        const events = Array.isArray(edata.events) ? edata.events : [];
+        const rawEvents = Array.isArray(edata.events) ? edata.events : [];
         if (!ok) return;
 
-        group("[RecommendedEvents] Upcoming events (raw)", () => {
+        const now = Date.now();
+        const pool = rawEvents
+          .map((e) => {
+            const startTs = ts(e.startTime || e.time || e.date);
+            const endTsRaw = ts(e.endTime); // don't default to startTime; respect missing end
+            const hasEnd = endTsRaw > 0 && (!startTs || endTsRaw >= startTs);
+            const endTs = hasEnd ? endTsRaw : 0;
+
+            // backend hints for live/completion
+            const statusStr = String(e?.status || e?.state || "").toLowerCase();
+            const liveBackend = e?.ongoing === true || e?.isLive === true || e?.live === true || statusStr === "live";
+
+            const completedBackend =
+              e?.isCompleted === true ||
+              ["completed", "ended", "finished", "past", "closed", "cancelled"].includes(statusStr) ||
+              e?.active === false || e?.isActive === false;
+
+            // time-based flags
+            const timeOngoing =
+              startTs > 0 &&
+              (hasEnd ? (startTs <= (now + SKEW) && (now - SKEW) <= endTs) : false);
+
+            const isOngoing = !!(liveBackend || timeOngoing);
+            const isCompleted = !!(completedBackend || (hasEnd && endTs < (now - SKEW)));
+            const isUpcoming = startTs >= (now - SKEW); // in future (or just about to start)
+
+            return {
+              ...e,
+              _startTs: startTs,
+              _endTs: endTs || null,
+              _isOngoing: isOngoing && !isCompleted,
+              _isUpcoming: !isCompleted && isUpcoming,
+              _isCompleted: isCompleted,
+              // debug-only helpers
+              _dbg_live_backend: liveBackend,
+              _dbg_completed_backend: completedBackend,
+              _dbg_hasEnd: hasEnd,
+            };
+          })
+          // Only candidates we’d ever display: NOT completed AND (live OR upcoming)
+          .filter((e) => !e._isCompleted && (e._isOngoing || e._isUpcoming));
+
+        // Visibility: show why each item is in the pool
+        group("[RecommendedEvents] Candidate pool (NOT completed ∧ (live ∨ upcoming))", () => {
           console.table(
-            events.map((e) => ({
-              _id: e._id,
+            pool.map((e) => ({
+              id: e._id,
               name: e.name,
-              tags: Array.isArray(e.tags) ? e.tags.join(", ") : String(e.tags || ""),
+              ongoing: e._isOngoing,
+              upcoming: e._isUpcoming,
+              completed: e._isCompleted,
+              start: e.startTime,
+              end: e.endTime,
+              live_backend: e._dbg_live_backend,
+              completed_backend: e._dbg_completed_backend,
+              hasEnd: e._dbg_hasEnd,
             }))
           );
         }, true);
 
-        group("[RecommendedEvents] Preferences (from localStorage)", () => {
-          console.log(prefs);
+        // Keep upcoming-like ordering (live first → soonest)
+        pool.sort((a, b) => {
+          if (a._isOngoing && !b._isOngoing) return -1;
+          if (!a._isOngoing && b._isOngoing) return 1;
+          return (a._startTs || 0) - (b._startTs || 0);
         });
 
-        setUpcomingEvents(events);
-
-        // zero-shot request
-        const body = { events, preferences: prefs, topK: 12, mode: "hybrid" };
+        // 2) Ask recommender only about this pool
+        const body = { events: pool, preferences: prefs, topK: 24, mode: "hybrid" };
         group("[RecommendedEvents] Request to /api/event/recommend-zero-shot", () => {
           console.dir(body);
         }, true);
@@ -175,28 +206,47 @@ export default function RecommendedEvents() {
           credentials: "include",
           body: JSON.stringify(body),
         });
-
         const rdata = await rres.json().catch(() => ({}));
         if (!rres.ok || !rdata?.success) {
           throw new Error(rdata?.message || `Recommender error (${rres.status})`);
         }
 
-        const list = Array.isArray(rdata.recommendations) ? rdata.recommendations : [];
+        // 3) Merge scorer output with our flags/timestamps
+        const list = (Array.isArray(rdata.recommendations) ? rdata.recommendations : []).map((r) => {
+          const base = pool.find((p) => String(p._id) === String(r._id)) || {};
+          return {
+            ...base,
+            ...r,
+            _startTs: base._startTs,
+            _endTs: base._endTs,
+            _isOngoing: !!base._isOngoing,
+            _isUpcoming: !!base._isUpcoming,
+            _isCompleted: !!base._isCompleted,
+          };
+        });
 
-        // refined matrix
-        printScoreMatrix(list, prefs);
-
-        // compact summary
-        group("[RecommendedEvents] Summary (rank / overlap / finalScore)", () => {
+        group("[RecommendedEvents] Scored (pre-filter)", () => {
           console.table(
-            list.map((e, idx) => ({
-              rank: idx + 1,
+            list.map((e, i) => ({
+              i,
+              ongoing: e._isOngoing,
+              upcoming: e._isUpcoming,
+              completed: e._isCompleted,
+              score: Number((e._finalScore ?? e.score) || 0).toFixed(3),
               name: e.name,
-              overlap: e._overlap ?? 0,
-              finalScore: Number((e._finalScore ?? e.score) || 0).toFixed(4),
             }))
           );
         }, true);
+
+        // 4) Sort for display (we'll still do a strict final filter later)
+        list.sort((a, b) => {
+          if (a._isOngoing && !b._isOngoing) return -1;
+          if (!a._isOngoing && b._isOngoing) return 1;
+          const aScore = Number((a._finalScore ?? a.score) || 0);
+          const bScore = Number((b._finalScore ?? b.score) || 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return (a._startTs || 0) - (b._startTs || 0);
+        });
 
         setRecommendations(list);
       } catch (e) {
@@ -212,21 +262,43 @@ export default function RecommendedEvents() {
     return () => { ok = false; };
   }, [prefs]);
 
-  // threshold filter
+  // STRICT final gate: show only taste matches (score >= threshold) AND NOT completed
   const filtered = useMemo(() => {
-    const pass = recommendations.filter(
-      (e) => (typeof e._finalScore === "number" ? e._finalScore : e.score || 0) >= MIN_FINAL_SCORE
-    );
-    group(`[RecommendedEvents] Applying MIN_FINAL_SCORE >= ${MIN_FINAL_SCORE}`, () => {
+    const out = recommendations.filter((e) => {
+      const score = Number((e._finalScore ?? e.score) || 0);
+      return !e._isCompleted && score >= MIN_FINAL_SCORE;
+    });
+
+    group(`[RecommendedEvents] FINAL FILTER (score >= ${MIN_FINAL_SCORE} ∧ !completed)`, () => {
       console.table(
-        pass.map((e, idx) => ({
-          rank: idx + 1,
+        out.map((e, i) => ({
+          i,
+          ongoing: e._isOngoing,
+          upcoming: e._isUpcoming,
+          completed: e._isCompleted,
+          score: Number((e._finalScore ?? e.score) || 0).toFixed(3),
           name: e.name,
-          finalScore: Number((e._finalScore ?? e.score) || 0).toFixed(4),
+        }))
+      );
+      const dropped = recommendations.filter((e) => !out.includes(e));
+      console.table(
+        dropped.map((e) => ({
+          reason:
+            e._isCompleted
+              ? "completed"
+              : Number((e._finalScore ?? e.score) || 0) < MIN_FINAL_SCORE
+              ? `score < ${MIN_FINAL_SCORE}`
+              : "filtered by other gate",
+          ongoing: !!e._isOngoing,
+          upcoming: !!e._isUpcoming,
+          completed: !!e._isCompleted,
+          score: Number((e._finalScore ?? e.score) || 0).toFixed(3),
+          name: e.name,
         }))
       );
     }, true);
-    return pass;
+
+    return out;
   }, [recommendations]);
 
   // slider auto-advance
@@ -287,7 +359,7 @@ export default function RecommendedEvents() {
     }
   };
 
-  /* ---------------- UI ---------------- */
+  /* ---------------- UI (unchanged) ---------------- */
   if (loading) {
     return (
       <section className={`px-4 sm:px-8 md:px-25 lg:px-27 pb-20 transition-colors duration-500 ${isDarkMode ? "bg-gray-900" : "bg-white"}`}>
@@ -302,7 +374,6 @@ export default function RecommendedEvents() {
           </div>
         </div>
 
-        {/* Centered loader panel */}
         <div
           className={`relative rounded-2xl shadow-2xl transition-colors duration-500
             ${isDarkMode ? "bg-gradient-to-br from-gray-800 to-gray-700" : "bg-gradient-to-br from-purple-50 to-white"}
@@ -385,6 +456,7 @@ export default function RecommendedEvents() {
             {filtered.map((event) => {
               const organizerName = event.organizer?.name || "Unknown";
               const registered = isUserRegistered(event);
+              const scoreVal = Number((event._finalScore ?? event.score) || 0);
 
               return (
                 <div
@@ -399,10 +471,15 @@ export default function RecommendedEvents() {
                       className="h-full w-full object-cover"
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
-                    {((event._finalScore ?? event.score) || 0) >= MIN_FINAL_SCORE && (
+                    {scoreVal >= MIN_FINAL_SCORE && (
                       <div className="absolute top-4 left-4 bg-gradient-to-r from-purple-500 to-purple-600 text-white px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1">
                         <Brain className="w-3 h-3" />
                         High Match
+                      </div>
+                    )}
+                    {event._isOngoing && (
+                      <div className="absolute top-4 right-4 bg-green-600/90 text-white px-3 py-1 rounded-full text-xs font-semibold">
+                        Live now
                       </div>
                     )}
                     <div className="absolute bottom-4 right-4 text-white text-sm">
@@ -418,7 +495,7 @@ export default function RecommendedEvents() {
                           {event.name || "Untitled Event"}
                         </h3>
                         <span className={`ml-2 text-xs px-2 py-1 rounded-full ${isDarkMode ? "bg-purple-900/40 text-purple-200" : "bg-purple-100 text-purple-800"}`}>
-                          {Number((event._finalScore ?? event.score) || 0).toFixed(3)}
+                          {scoreVal.toFixed(3)}
                         </span>
                       </div>
 

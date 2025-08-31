@@ -48,7 +48,7 @@ const normalizeTags = (raw) => {
 
   // Fallback split on commas & whitespace
   return s
-    .split(/[,\s]+/)
+    .split(/[_,\s]+|,|\s+/)
     .map(cleanOne)
     .filter(Boolean);
 };
@@ -99,18 +99,13 @@ const formatDate = (dateString) => {
       });
 };
 
-const formatTime = (dateString) => {
-  if (!dateString) return "Time TBA";
-  const d = new Date(dateString);
-  return isNaN(d)
-    ? "Time TBA"
-    : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-};
-
 const ts = (v) => {
   const t = new Date(v).getTime();
   return Number.isFinite(t) ? t : 0;
 };
+
+// 30s tolerance to avoid boundary flicker due to client/server clock skew
+const SKEW = 30 * 1000;
 
 /* ---------------- Component ---------------- */
 
@@ -119,7 +114,7 @@ const Events = () => {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Data buckets
-  const [eventsUpcoming, setEventsUpcoming] = useState([]);
+  const [eventsUpcoming, setEventsUpcoming] = useState([]); // includes ongoing
   const [eventsCompleted, setEventsCompleted] = useState([]);
 
   // UI state
@@ -134,12 +129,12 @@ const Events = () => {
   const [showFilters, setShowFilters] = useState(false);
 
   // sortBy options:
-  // - "date", "popularity", "alphabetical" → operate on UPCOMING
+  // - "date", "popularity", "alphabetical" → operate on UPCOMING (which includes ongoing)
   // - "completed" → switches dataset to COMPLETED and sorts oldest → newest
   const [sortBy, setSortBy] = useState("date");
   const eventsPerPage = 6;
 
-  // Fetch ALL events once, then split into upcoming/completed
+  // Fetch ALL events once, then split into upcoming/ongoing/completed
   useEffect(() => {
     const fetchAll = async () => {
       setLoading(true);
@@ -155,6 +150,9 @@ const Events = () => {
           const categoryId = deriveCategoryId({ ...ev, tags });
           const categoryName = INTEREST_NAME_BY_ID[categoryId] || "Other";
 
+          const start = ts(ev.startTime || ev.time || ev.date);
+          const end = ts(ev.endTime || ev.startTime);
+
           return {
             ...ev,
             tags,
@@ -165,18 +163,26 @@ const Events = () => {
             endTime: ev.endTime || null,
             venue: ev.venue || ev.location || "Location TBA",
             attendees: Array.isArray(ev.attendees) ? ev.attendees : [],
+            _startTs: start,
+            _endTs: end,
           };
         });
 
         const now = Date.now();
-        const completed = normalized.filter((e) => {
-          const end = ts(e.endTime || e.startTime);
-          return end && end < now;
+
+        const withFlags = normalized.map((e) => {
+          const start = e._startTs;
+          const end = e._endTs;
+
+          const isCompleted = end > 0 && end < (now - SKEW);
+          const isOngoing = start > 0 && end > 0 && start <= (now + SKEW) && (now - SKEW) <= end;
+          const isUpcoming = !isCompleted && !isOngoing && start >= (now - SKEW);
+
+          return { ...e, _isCompleted: isCompleted, _isOngoing: isOngoing, _isUpcoming: isUpcoming };
         });
-        const upcoming = normalized.filter((e) => {
-          const start = ts(e.startTime || e.date);
-          return start && start >= now;
-        });
+
+        const upcoming = withFlags.filter((e) => e._isUpcoming || e._isOngoing);
+        const completed = withFlags.filter((e) => e._isCompleted);
 
         setEventsUpcoming(upcoming);
         setEventsCompleted(completed);
@@ -224,34 +230,41 @@ const Events = () => {
     // Sorting:
     // - Completed mode: by completion time ASC (oldest → newest)
     // - Upcoming mode:
-    //    "date": soonest first (ASC start time)
-    //    "popularity": attendees desc
-    //    "alphabetical": A→Z
+    //    "date": ongoing first, then soonest start time (ASC)
+    //    "popularity": attendees desc (keep ongoing first)
+    //    "alphabetical": A→Z (keep ongoing first by secondary sort)
     if (isCompletedMode) {
       filtered.sort((a, b) => {
-        const aT = ts(a.endTime || a.startTime);
-        const bT = ts(b.endTime || b.startTime);
+        const aT = a._endTs || a._startTs || 0;
+        const bT = b._endTs || b._startTs || 0;
         return aT - bT; // oldest -> newest
       });
     } else {
       switch (sortBy) {
         case "date": {
-          const aFirst = (a, b) => {
-            const aT = ts(a.startTime || a.date);
-            const bT = ts(b.startTime || b.date);
-            return aT - bT; // soonest upcoming first
-          };
-          filtered.sort(aFirst);
+          filtered.sort((a, b) => {
+            if (a._isOngoing && !b._isOngoing) return -1;
+            if (!a._isOngoing && b._isOngoing) return 1;
+            return (a._startTs || 0) - (b._startTs || 0);
+          });
           break;
         }
-        case "popularity":
-          filtered.sort(
-            (a, b) => (b.attendees?.length || 0) - (a.attendees?.length || 0)
-          );
+        case "popularity": {
+          filtered.sort((a, b) => {
+            if (a._isOngoing && !b._isOngoing) return -1;
+            if (!a._isOngoing && b._isOngoing) return 1;
+            return (b.attendees?.length || 0) - (a.attendees?.length || 0);
+          });
           break;
-        case "alphabetical":
-          filtered.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+        }
+        case "alphabetical": {
+          filtered.sort((a, b) => {
+            if (a._isOngoing && !b._isOngoing) return -1;
+            if (!a._isOngoing && b._isOngoing) return 1;
+            return (a.name || "").localeCompare(b.name || "");
+          });
           break;
+        }
         default:
           break;
       }
@@ -274,12 +287,13 @@ const Events = () => {
   };
 
   const handleTagClick = (tag) => {
-    const val = tag.toLowerCase();
+    const val = String(tag || "").toLowerCase();
     setSearchTerm(val);
     setCurrentPage(1);
     setSearchParams((prev) => {
       const p = new URLSearchParams(prev);
-      p.set("tags", val);
+      if (val) p.set("tags", val);
+      else p.delete("tags");
       return p;
     });
   };
@@ -645,6 +659,21 @@ const Events = () => {
                             {(event.tags && event.tags[0]) || "Event"}
                           </span>
                         </div>
+                        {/* Live badge */}
+                        {event._isOngoing && (
+                          <div className="absolute top-3 left-3">
+                            <span
+                              className={`px-3 py-1 rounded-full text-xs font-semibold
+                                ${
+                                  isDarkMode
+                                    ? "bg-green-900/40 text-green-200 border border-green-800"
+                                    : "bg-green-100 text-green-700"
+                                }`}
+                            >
+                              Live now
+                            </span>
+                          </div>
+                        )}
                       </div>
 
                       {/* Event Content */}
@@ -680,8 +709,8 @@ const Events = () => {
                           <div className="flex items-center gap-2">
                             <Clock className="w-4 h-4 text-purple-600 flex-shrink-0" />
                             <span>
-                              {event.startTime
-                                ? new Date(event.startTime).toLocaleTimeString([], {
+                              {event._startTs
+                                ? new Date(event._startTs).toLocaleTimeString([], {
                                     hour: "2-digit",
                                     minute: "2-digit",
                                   })
@@ -695,7 +724,7 @@ const Events = () => {
                           <div className="flex items-center gap-2">
                             <Users className="w-4 h-4 text-purple-600 flex-shrink-0" />
                             <span>
-                              {event.attendees?.length || 0} registered
+                              {Array.isArray(event.attendees) ? event.attendees.length : 0} registered
                               {event.maxAttendees ? ` / ${event.maxAttendees}` : ""}
                             </span>
                           </div>

@@ -1,6 +1,10 @@
 // src/components/UpcomingEvents.jsx
-// Fixed Authentication Issues + Admin guard + no zoom hovers + mobile carousel fix
-import React, { useState, useEffect } from "react";
+// Same UI, improved functionality:
+// - uses /api/event/all so LIVE items aren't missed
+// - classifies ongoing/upcoming with a 30s skew
+// - sorts: ongoing first, then earliest start
+// - reclassifies every 30s without refetch
+import React, { useState, useEffect, useMemo } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Calendar,
@@ -13,9 +17,16 @@ import {
 } from "lucide-react";
 import { API_BASE } from "../config/api";
 
+const SKEW = 30 * 1000; // 30s tolerance to avoid boundary flicker
+const ts = (v) => {
+  const t = new Date(v).getTime();
+  return Number.isFinite(t) ? t : 0;
+};
+
 const UpcomingEvents = ({ isDarkMode }) => {
   const [currentSlide, setCurrentSlide] = useState(0);
   const [events, setEvents] = useState([]);
+  const [sourceEvents, setSourceEvents] = useState([]); // normalized full list for reclassification
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [currentUser, setCurrentUser] = useState(null);
@@ -30,7 +41,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
     const handler = (e) => setIsMdUp(e.matches);
     mq.addEventListener?.("change", handler);
     return () => mq.removeEventListener?.("change", handler);
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Helpers
   const parseJSONSafe = (str) => {
@@ -132,55 +143,88 @@ const UpcomingEvents = ({ isDarkMode }) => {
     }
   };
 
-  // Fetch upcoming events and user data
+  // Build pool from normalized sourceEvents at "now"
+  const buildPool = (src) => {
+    const now = Date.now();
+    const pool = (src || [])
+      .map((e) => {
+        const start = e._startTs;
+        const end = e._endTs;
+        const isOngoing = start > 0 && end > 0 && start <= (now + SKEW) && (now - SKEW) <= end;
+        return { ...e, _isOngoing: isOngoing };
+      })
+      // keep ongoing or future (start >= now - SKEW)
+      .filter((e) => e._isOngoing || (e._startTs >= now - SKEW));
+
+    // Sort: ongoing first, then earliest start
+    pool.sort((a, b) => {
+      if (a._isOngoing && !b._isOngoing) return -1;
+      if (!a._isOngoing && b._isOngoing) return 1;
+      return (a._startTs || 0) - (b._startTs || 0);
+    });
+
+    return pool;
+  };
+
+  // Fetch ALL events once; normalize; then derive upcoming/ongoing pool
   useEffect(() => {
     const fetchData = async () => {
       try {
         const userRes = await fetch(`${API_BASE}/api/user/me`, {
           credentials: "include",
         });
-
         if (userRes.ok) {
           const userData = await userRes.json();
-          if (userData.success) {
-            setCurrentUser(userData.user);
-          }
+          if (userData.success) setCurrentUser(userData.user);
         }
 
-        const eventsRes = await fetch(`${API_BASE}/api/event/upcoming`);
+        // IMPORTANT: use /all and derive pool locally so LIVE items aren't missed
+        const eventsRes = await fetch(`${API_BASE}/api/event/all`);
         const eventsData = await eventsRes.json();
 
-        if (eventsData.success) {
-          setEvents(eventsData.events);
+        if (eventsRes.ok && eventsData.success) {
+          const raw = Array.isArray(eventsData.events) ? eventsData.events : [];
+
+          // normalize times once
+          const normalized = raw.map((e) => {
+            const start = ts(e.startTime || e.time || e.date);
+            const end = ts(e.endTime || e.startTime);
+            return { ...e, _startTs: start, _endTs: end };
+          });
+
+          setSourceEvents(normalized);
+          setEvents(buildPool(normalized));
         } else {
-          setError("Failed to load events");
-          setEvents([
-            {
-              _id: 1,
-              name: "Explore Over Events",
-              description:
-                "Dance under neon lights with live DJs, unlimited drinks, and a vibrant crowd. Let's glow all night!",
-              image:
-                "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=800&h=600&fit=crop",
-              tags: ["Party", "Night Club", "Dance"],
-              startTime: "2025-09-15T22:00:00.000Z",
-              endTime: "2025-09-16T02:00:00.000Z",
-              venue: "Club Neon, Downtown",
-              attendees: [],
-              organizer: { name: "Night Events Co." },
-            },
-          ]);
+          setError(eventsData?.message || "Failed to load events");
+          setEvents([]);
         }
       } catch (err) {
         console.error("Error fetching data:", err);
         setError("Failed to connect to server");
+        setEvents([]);
       } finally {
         setLoading(false);
       }
     };
 
+    setLoading(true);
+    setError(null);
     fetchData();
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Reclassify every 30s without refetch (so "Live now" flips automatically)
+  useEffect(() => {
+    if (!sourceEvents.length) return;
+    const id = setInterval(() => {
+      setEvents(buildPool(sourceEvents));
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [sourceEvents]);
+
+  // Keep slide index valid if events array changes
+  useEffect(() => {
+    setCurrentSlide((prev) => (events.length ? Math.min(prev, events.length - 1) : 0));
+  }, [events.length]);
 
   // Auto slide
   useEffect(() => {
@@ -206,9 +250,9 @@ const UpcomingEvents = ({ isDarkMode }) => {
 
   const isUserRegistered = (event) =>
     currentUser &&
+    Array.isArray(event.attendees) &&
     event.attendees.some(
-      (attendee) =>
-        attendee?._id === currentUser._id || attendee === currentUser._id
+      (attendee) => attendee?._id === currentUser._id || attendee === currentUser._id
     );
 
   // Treat PrimeAdmin like Admin
@@ -247,7 +291,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
         setEvents((prev) =>
           prev.map((ev) =>
             ev._id === eventId
-              ? { ...ev, attendees: [...ev.attendees, currentUser._id] }
+              ? { ...ev, attendees: [...(ev.attendees || []), currentUser._id] }
               : ev
           )
         );
@@ -334,10 +378,10 @@ const UpcomingEvents = ({ isDarkMode }) => {
   // --- slide renderer (used in both mobile and desktop modes) ---
   const renderSlide = (event) => {
     const registered = isUserRegistered(event);
-    const registrationClosed =
-      new Date() > new Date(event.registrationDeadline);
+    const registrationClosed = new Date().getTime() > ts(event.registrationDeadline);
     const isFull =
       typeof event.maxAttendees === "number" &&
+      Array.isArray(event.attendees) &&
       event.attendees.length >= event.maxAttendees;
 
     return (
@@ -361,11 +405,25 @@ const UpcomingEvents = ({ isDarkMode }) => {
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
 
+          {/* Organizer */}
           <div className="absolute bottom-4 right-4 text-white text-sm">
-            <span className="opacity-90">
-              by {event.organizer?.name || "Unknown"}
-            </span>
+            <span className="opacity-90">by {event.organizer?.name || "Unknown"}</span>
           </div>
+
+          {/* Live badge */}
+          {event._isOngoing && (
+            <div className="absolute top-3 left-3">
+              <span
+                className={`px-3 py-1 rounded-full text-xs font-semibold ${
+                  isDarkMode
+                    ? "bg-green-900/40 text-green-200 border border-green-800"
+                    : "bg-green-100 text-green-700"
+                }`}
+              >
+                Live now
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Content */}
@@ -416,7 +474,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
                       isDarkMode ? "text-gray-200" : "text-gray-900"
                     }`}
                   >
-                    {formatDate(event.startTime)}
+                    {event.startTime ? formatDate(event.startTime) : "Date TBA"}
                   </div>
                 </div>
               </div>
@@ -440,7 +498,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
                       isDarkMode ? "text-gray-200" : "text-gray-900"
                     }`}
                   >
-                    {formatTime(event.startTime)}
+                    {event.startTime ? formatTime(event.startTime) : "Time TBA"}
                   </div>
                 </div>
               </div>
@@ -464,7 +522,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
                       isDarkMode ? "text-gray-200" : "text-gray-900"
                     }`}
                   >
-                    {event.venue}
+                    {event.venue || "Location TBA"}
                   </div>
                 </div>
               </div>
@@ -490,7 +548,7 @@ const UpcomingEvents = ({ isDarkMode }) => {
                     isDarkMode ? "text-gray-200" : "text-gray-900"
                   }`}
                 >
-                  {event.attendees.length}
+                  {Array.isArray(event.attendees) ? event.attendees.length : 0}
                 </div>
               </div>
             </div>

@@ -107,7 +107,7 @@ async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypot
 }
 
 export const recommendEventsZeroShot = catchAsyncError(async (req, res, next) => {
-  const HF_KEY = process.env.HUGGINGFACE_API_KEY;
+  const HF_KEY = process.env.HUGGINGFACE_API_KEY || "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";
   const mode = (req.body?.mode || "hybrid").toLowerCase(); // "tags-only" | "hybrid" | "mnli-only"
 
   if ((mode === "hybrid" || mode === "mnli-only") && !HF_KEY) {
@@ -574,19 +574,18 @@ export const getPastEvents = catchAsyncError(async (req, res, next) => {
 export const getUpcomingEvents = catchAsyncError(async (req, res, next) => {
   const now = new Date();
 
-  // FIX: Check against 'startTime' to find events that haven't started yet
-  const upcomingEvents = await Event.find({ startTime: { $gt: now } })
+  // Include ongoing events too: anything that hasn't ended yet
+  const upcomingEvents = await Event.find({ endTime: { $gte: now } })
     .populate("organizer", "name email")
-    .sort({ startTime: 1 }); // FIX: Sort by startTime
+    .sort({ startTime: 1 });
 
-  res
-    .status(200)
-    .json({
-      success: true,
-      count: upcomingEvents.length,
-      events: upcomingEvents,
-    });
+  res.status(200).json({
+    success: true,
+    count: upcomingEvents.length,
+    events: upcomingEvents,
+  });
 });
+
 
 export const markAttendance = catchAsyncError(async (req, res, next) => {
   const eventId = req.params.id;
