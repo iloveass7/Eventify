@@ -11,7 +11,8 @@ import userRouter from "./Route/userRoutes.js";
 import eventRouter from "./Route/eventRoutes.js";
 import adminRouter from "./Route/adminRoutes.js";
 import chatbotRouter from "./Route/chatbotRoutes.js";
-
+import { scheduleEventReminders } from "./Automation/eventReminders.js";
+import notificationRouter from "./Route/notificationRoutes.js";
 config();
 const PORT = process.env.PORT || 8000;
 
@@ -35,21 +36,24 @@ app.use(express.urlencoded({ extended: true }));
 
 // Health check
 app.get("/", (req, res) => {
-  res.status(200).json({ success: true, message: "Server is running successfully!" });
+  res
+    .status(200)
+    .json({ success: true, message: "Server is running successfully!" });
 });
 
 app.use("/api/user", userRouter);
 app.use("/api/event", eventRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/chatbot", chatbotRouter);
+app.use("/api/notifications", notificationRouter);
 app.use(errorMiddleware);
 (async function bootstrap() {
   try {
-    await connectDb();                 // 1) DB up
-    await ensurePrimeAdmin();          // 2) make sure Prime Admin exists
-    await connectCloudinary();         // 3) init cloudinary (await if it returns a promise)
-    removeUnverifiedAccounts();        // 4) start scheduled job / cron
-
+    await connectDb(); // 1) DB up
+    await ensurePrimeAdmin(); // 2) make sure Prime Admin exists
+    await connectCloudinary(); // 3) init cloudinary (await if it returns a promise)
+    removeUnverifiedAccounts(); // 4) start scheduled job / cron
+    scheduleEventReminders();
     app.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);
     });

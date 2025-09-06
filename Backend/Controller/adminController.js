@@ -5,7 +5,6 @@ import { catchAsyncError } from "../Middleware/catchAsyncError.js";
 import User from "../Schema/userSchema.js";
 import Event from "../Schema/eventSchema.js";
 
-
 const LINK_SECRET =
   process.env.PRIME_ADMIN_LINK_SECRET ||
   process.env.JWT_SECRET_KEY ||
@@ -43,8 +42,12 @@ function pageShell(title, body) {
 </style></head>
 <body><div class="card">${body}</div></body></html>`;
 }
-function htmlSuccess(msg) { return pageShell("Success", `<h1 class="ok">Success</h1><p>${msg}</p>`); }
-function htmlFail(msg) { return pageShell("Error", `<h1 class="err">Error</h1><p>${msg}</p>`); }
+function htmlSuccess(msg) {
+  return pageShell("Success", `<h1 class="ok">Success</h1><p>${msg}</p>`);
+}
+function htmlFail(msg) {
+  return pageShell("Error", `<h1 class="err">Error</h1><p>${msg}</p>`);
+}
 
 /* ============================================================================
    Dashboard stats and charts
@@ -100,14 +103,24 @@ export const markAttendance = catchAsyncError(async (req, res, next) => {
   const event = await Event.findById(eventId);
   if (!event) return next(new ErrorHandler("Event not found.", 404));
 
-  const isRegistered =
-    event.attendees.some((a) => String(a) === String(userId));
+  const isRegistered = event.attendees.some(
+    (a) => String(a) === String(userId)
+  );
   if (!isRegistered) {
-    return next(new ErrorHandler("This user is not registered for the event.", 400));
+    return next(
+      new ErrorHandler("This user is not registered for the event.", 400)
+    );
   }
 
-  await Event.updateOne({ _id: eventId }, { $addToSet: { attendedBy: userId } });
-
+  await Event.updateOne(
+    { _id: eventId },
+    { $addToSet: { attendedBy: userId } }
+  );
+  await createNotification(
+    userId,
+    `Your certificate for "${event.name}" is now available to download!`,
+    `/certificates`
+  );
   res.status(200).json({
     success: true,
     message: "User attendance marked successfully.",
@@ -127,7 +140,7 @@ export const getAllAttendees = catchAsyncError(async (req, res, next) => {
 
 export const listUsers = catchAsyncError(async (req, res) => {
   const {
-    role,            // "Student" | "Admin" | undefined
+    role, // "Student" | "Admin" | undefined
     search = "",
     page = 1,
     limit = 20,
@@ -141,7 +154,7 @@ export const listUsers = catchAsyncError(async (req, res) => {
   if (search && String(search).trim()) {
     const s = String(search).trim();
     q.$or = [
-      { name:  { $regex: s, $options: "i" } },
+      { name: { $regex: s, $options: "i" } },
       { email: { $regex: s, $options: "i" } },
       { phone: { $regex: s, $options: "i" } },
     ];
@@ -149,11 +162,11 @@ export const listUsers = catchAsyncError(async (req, res) => {
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const perPage = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
-  const skip    = (pageNum - 1) * perPage;
+  const skip = (pageNum - 1) * perPage;
 
   const allowedSort = new Set(["createdAt", "name", "email"]);
   const sortField = allowedSort.has(sort) ? sort : "createdAt";
-  const sortDir   = order === "asc" ? 1 : -1;
+  const sortDir = order === "asc" ? 1 : -1;
 
   const [users, total] = await Promise.all([
     User.find(q)
@@ -223,7 +236,9 @@ export const bulkDeleteUsers = catchAsyncError(async (req, res, next) => {
       _id: { $nin: targetIds },
     });
     if (remainingAdmins === 0) {
-      return next(new ErrorHandler("You cannot delete the last remaining admin.", 400));
+      return next(
+        new ErrorHandler("You cannot delete the last remaining admin.", 400)
+      );
     }
   }
 
@@ -241,8 +256,9 @@ export const bulkDeleteUsers = catchAsyncError(async (req, res, next) => {
 });
 
 export const listAdminRequests = catchAsyncError(async (_req, res) => {
-  const pending = await User.find({ "adminRequest.status": "pending" })
-    .select("name email phone createdAt");
+  const pending = await User.find({ "adminRequest.status": "pending" }).select(
+    "name email phone createdAt"
+  );
   res.json({ success: true, pending });
 });
 
@@ -360,4 +376,3 @@ export const emailRejectAdmin = catchAsyncError(async (req, res) => {
 
   return badHtml(res, 200, "Request rejected.");
 });
-

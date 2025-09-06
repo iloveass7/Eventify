@@ -6,6 +6,7 @@ import PDFDocument from "pdfkit";
 import { deleteFromCloudinary } from "../Utils/cloudinary.js";
 import fetch from "node-fetch";
 import User from "../Schema/userSchema.js";
+import createNotification from "../Utils/createNotification.js";
 
 function normalizeTagsInput(raw) {
   if (raw == null) return [];
@@ -56,13 +57,22 @@ const normalize = (arr) =>
   Array.from(
     new Set(
       (Array.isArray(arr) ? arr : [])
-        .map((s) => String(s || "").trim().toLowerCase())
+        .map((s) =>
+          String(s || "")
+            .trim()
+            .toLowerCase()
+        )
         .filter(Boolean)
     )
   );
 
-
-async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypothesisTemplate }) {
+async function zeroShotClassify({
+  text,
+  labels,
+  apiKey,
+  timeoutMs = 15000,
+  hypothesisTemplate,
+}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
 
@@ -81,7 +91,9 @@ async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypot
             candidate_labels: labels,
             multi_label: true,
             // make intent explicit for the classifier
-            ...(hypothesisTemplate ? { hypothesis_template: hypothesisTemplate } : {}),
+            ...(hypothesisTemplate
+              ? { hypothesis_template: hypothesisTemplate }
+              : {}),
           },
         }),
         signal: ctrl.signal,
@@ -90,7 +102,10 @@ async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypot
 
     const data = await res.json();
     if (!res.ok) {
-      const msg = data?.error || data?.message || `HF error ${res.status} ${res.statusText}`;
+      const msg =
+        data?.error ||
+        data?.message ||
+        `HF error ${res.status} ${res.statusText}`;
       throw new Error(msg);
     }
 
@@ -106,106 +121,129 @@ async function zeroShotClassify({ text, labels, apiKey, timeoutMs = 15000, hypot
   }
 }
 
-export const recommendEventsZeroShot = catchAsyncError(async (req, res, next) => {
-  const HF_KEY = process.env.HUGGINGFACE_API_KEY || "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";
-  const mode = (req.body?.mode || "hybrid").toLowerCase(); // "tags-only" | "hybrid" | "mnli-only"
+export const recommendEventsZeroShot = catchAsyncError(
+  async (req, res, next) => {
+    const HF_KEY =
+      process.env.HUGGINGFACE_API_KEY ||
+      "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";
+    const mode = (req.body?.mode || "hybrid").toLowerCase(); // "tags-only" | "hybrid" | "mnli-only"
 
-  if ((mode === "hybrid" || mode === "mnli-only") && !HF_KEY) {
-    return next(new ErrorHandler("HUGGINGFACE_API_KEY not configured on the server.", 500));
-  }
-
-  const rawEvents = Array.isArray(req.body?.events) ? req.body.events : [];
-  const prefs = normalize(req.body?.preferences);
-  const topK = Math.min(Number(req.body?.topK || 6), 24);
-
-  if (!rawEvents.length) {
-    return res.status(200).json({ success: true, recommendations: [] });
-  }
-
-  // If no preferences, just return earliest upcoming (fallback)
-  if (!prefs.length) {
-    const sorted = rawEvents
-      .slice()
-      .sort((a, b) => new Date(a.startTime) - new Date(b.startTime))
-      .slice(0, topK);
-    return res.status(200).json({
-      success: true,
-      recommendations: sorted.map((e) => ({ ...e, score: 0, labelScores: {}, _overlap: 0 })),
-    });
-  }
-
-  const prefSet = new Set(prefs);
-  const results = [];
-
-  for (const e of rawEvents) {
-    const eventTags = normalize(e?.tags);
-    const overlap = eventTags.filter((t) => prefSet.has(t));
-    const overlapCount = overlap.length;
-
-    // --- 1) TAGS-ONLY scoring (strict, deterministic) ---
-    if (mode === "tags-only" || (mode === "hybrid" && overlapCount > 0)) {
-      // score: 1.0 if any overlap, tiny tie-breaker by count
-      const score = overlapCount > 0 ? 1 + Math.min(0.2, overlapCount * 0.05) : 0;
-      const labelScores = Object.fromEntries(
-        prefs.map((p) => [p, overlap.includes(p) ? 1 : 0])
+    if ((mode === "hybrid" || mode === "mnli-only") && !HF_KEY) {
+      return next(
+        new ErrorHandler(
+          "HUGGINGFACE_API_KEY not configured on the server.",
+          500
+        )
       );
-
-      results.push({
-        ...e,
-        score,
-        labelScores,
-        _overlap: overlapCount,
-        matchedTags: overlap,
-        _finalScore: score, // for your UI logs
-      });
-      continue;
     }
 
-    // --- 2) MNLI scoring (fallback or mnli-only) ---
-    if (mode === "hybrid" || mode === "mnli-only") {
-      // You can choose to send ONLY tags, or title+desc. If tags exist, this keeps it “about tags”.
-      // If you want more discovery, add name/description too.
-      const tagsText = eventTags.length ? `Tags: ${eventTags.join(", ")}` : "";
-      const text =
-        tagsText ||
-        [e?.name || "", e?.description || ""].join(". ").trim() ||
-        "Event";
+    const rawEvents = Array.isArray(req.body?.events) ? req.body.events : [];
+    const prefs = normalize(req.body?.preferences);
+    const topK = Math.min(Number(req.body?.topK || 6), 24);
 
-      const labelScores = await zeroShotClassify({
-        text,
-        labels: prefs,
-        apiKey: HF_KEY,
-        hypothesisTemplate: "This event is about {}.",
+    if (!rawEvents.length) {
+      return res.status(200).json({ success: true, recommendations: [] });
+    }
+
+    // If no preferences, just return earliest upcoming (fallback)
+    if (!prefs.length) {
+      const sorted = rawEvents
+        .slice()
+        .sort((a, b) => new Date(a.startTime) - new Date(b.startTime))
+        .slice(0, topK);
+      return res.status(200).json({
+        success: true,
+        recommendations: sorted.map((e) => ({
+          ...e,
+          score: 0,
+          labelScores: {},
+          _overlap: 0,
+        })),
       });
+    }
 
-      const mnliScore = Math.max(0, ...Object.values(labelScores));
+    const prefSet = new Set(prefs);
+    const results = [];
+
+    for (const e of rawEvents) {
+      const eventTags = normalize(e?.tags);
+      const overlap = eventTags.filter((t) => prefSet.has(t));
+      const overlapCount = overlap.length;
+
+      // --- 1) TAGS-ONLY scoring (strict, deterministic) ---
+      if (mode === "tags-only" || (mode === "hybrid" && overlapCount > 0)) {
+        // score: 1.0 if any overlap, tiny tie-breaker by count
+        const score =
+          overlapCount > 0 ? 1 + Math.min(0.2, overlapCount * 0.05) : 0;
+        const labelScores = Object.fromEntries(
+          prefs.map((p) => [p, overlap.includes(p) ? 1 : 0])
+        );
+
+        results.push({
+          ...e,
+          score,
+          labelScores,
+          _overlap: overlapCount,
+          matchedTags: overlap,
+          _finalScore: score, // for your UI logs
+        });
+        continue;
+      }
+
+      // --- 2) MNLI scoring (fallback or mnli-only) ---
+      if (mode === "hybrid" || mode === "mnli-only") {
+        // You can choose to send ONLY tags, or title+desc. If tags exist, this keeps it “about tags”.
+        // If you want more discovery, add name/description too.
+        const tagsText = eventTags.length
+          ? `Tags: ${eventTags.join(", ")}`
+          : "";
+        const text =
+          tagsText ||
+          [e?.name || "", e?.description || ""].join(". ").trim() ||
+          "Event";
+
+        const labelScores = await zeroShotClassify({
+          text,
+          labels: prefs,
+          apiKey: HF_KEY,
+          hypothesisTemplate: "This event is about {}.",
+        });
+
+        const mnliScore = Math.max(0, ...Object.values(labelScores));
+        results.push({
+          ...e,
+          score: mnliScore,
+          labelScores,
+          _overlap: 0,
+          matchedTags: [],
+          _finalScore: mnliScore, // for your UI logs
+        });
+        continue;
+      }
+
+      // safety net (shouldn't reach here)
       results.push({
         ...e,
-        score: mnliScore,
-        labelScores,
+        score: 0,
+        labelScores: {},
         _overlap: 0,
         matchedTags: [],
-        _finalScore: mnliScore, // for your UI logs
+        _finalScore: 0,
       });
-      continue;
     }
 
-    // safety net (shouldn't reach here)
-    results.push({ ...e, score: 0, labelScores: {}, _overlap: 0, matchedTags: [], _finalScore: 0 });
+    // Rank: exact tag matches first, then score, then earliest start
+    results.sort(
+      (a, b) =>
+        b._overlap - a._overlap ||
+        b.score - a.score ||
+        new Date(a.startTime) - new Date(b.startTime)
+    );
+
+    const recommendations = results.slice(0, topK);
+    res.status(200).json({ success: true, recommendations });
   }
-
-  // Rank: exact tag matches first, then score, then earliest start
-  results.sort(
-    (a, b) =>
-      (b._overlap - a._overlap) ||
-      (b.score - a.score) ||
-      (new Date(a.startTime) - new Date(b.startTime))
-  );
-
-  const recommendations = results.slice(0, topK);
-  res.status(200).json({ success: true, recommendations });
-});
-
+);
 
 export const viewAllEvents = catchAsyncError(async (req, res, next) => {
   const events = await Event.find().populate("organizer", "name email");
@@ -329,7 +367,7 @@ export const deleteEvent = catchAsyncError(async (req, res, next) => {
   if (!event) {
     return next(new ErrorHandler("Event not found.", 404));
   }
-  
+
   // Since the route already has isAdmin middleware, we don't need to check organizer
   // All admins can delete any event
   await event.deleteOne();
@@ -357,6 +395,11 @@ export const registerForEvent = catchAsyncError(async (req, res, next) => {
   }
   event.attendees.push(userId);
   await event.save();
+  await createNotification(
+    userId,
+    `You have successfully registered for "${event.name}".`,
+    `/event/${eventId}`
+  );
   res
     .status(200)
     .json({ success: true, message: "Successfully registered for the event." });
@@ -378,12 +421,14 @@ export const unregisterFromEvent = catchAsyncError(async (req, res, next) => {
     (attendeeId) => attendeeId.toString() !== userId.toString()
   );
   await event.save();
-  res
-    .status(200)
-    .json({
-      success: true,
-      message: "Successfully unregistered from the event.",
-    });
+  await createNotification(
+    userId,
+    `You have unregistered from "${event.name}".`
+  );
+  res.status(200).json({
+    success: true,
+    message: "Successfully unregistered from the event.",
+  });
 });
 
 export const generateCertificate = catchAsyncError(async (req, res, next) => {
@@ -445,11 +490,19 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     .fillColor(purple)
     .polygon([width, 0], [width - 180, 0], [width, 120])
     .fill();
-  doc.fillColor(purple2).polygon([width - 40, 0], [width - 260, 0], [width - 80, 180]).fill();
+  doc
+    .fillColor(purple2)
+    .polygon([width - 40, 0], [width - 260, 0], [width - 80, 180])
+    .fill();
   doc
     .lineWidth(3)
     .strokeColor(magenta)
-    .polygon([width - 70, 30], [width - 10, 90], [width - 70, 150], [width - 130, 90])
+    .polygon(
+      [width - 70, 30],
+      [width - 10, 90],
+      [width - 70, 150],
+      [width - 130, 90]
+    )
     .stroke()
     .restore();
 
@@ -459,11 +512,19 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     .fillColor(purple)
     .polygon([0, height], [0, height - 190], [190, height])
     .fill();
-  doc.fillColor(purple2).polygon([0, height], [0, height - 120], [120, height]).fill();
+  doc
+    .fillColor(purple2)
+    .polygon([0, height], [0, height - 120], [120, height])
+    .fill();
   doc
     .strokeColor(magenta)
     .lineWidth(3)
-    .polygon([18, height - 150], [150, height - 18], [18, height - 18], [-114, height - 150])
+    .polygon(
+      [18, height - 150],
+      [150, height - 18],
+      [18, height - 18],
+      [-114, height - 150]
+    )
     .stroke()
     .restore();
 
@@ -473,13 +534,23 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     .font("Helvetica-Bold")
     .fontSize(40)
     .text("CERTIFICATE", 0, 90, { align: "center" });
-  doc.font("Helvetica").fontSize(20).text("OF ACHIEVEMENT", { align: "center", characterSpacing: 2 });
+  doc
+    .font("Helvetica")
+    .fontSize(20)
+    .text("OF ACHIEVEMENT", { align: "center", characterSpacing: 2 });
 
   // Recipient
   doc.moveDown(1.2);
-  doc.font("Helvetica").fontSize(14).text("This certificate is awarded to:", { align: "center" });
+  doc
+    .font("Helvetica")
+    .fontSize(14)
+    .text("This certificate is awarded to:", { align: "center" });
   doc.moveDown(0.6);
-  doc.font("Helvetica-BoldOblique").fontSize(36).fillColor(purple2).text(req.user.name || "Participant", { align: "center" });
+  doc
+    .font("Helvetica-BoldOblique")
+    .fontSize(36)
+    .fillColor(purple2)
+    .text(req.user.name || "Participant", { align: "center" });
 
   // Highlighted event name
   doc.moveDown(0.2);
@@ -492,7 +563,12 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
   // Separator
   doc.moveDown(0.6);
   const sepY = doc.y + 15;
-  doc.moveTo(120, sepY).lineTo(width - 120, sepY).lineWidth(1).strokeColor("#888").stroke();
+  doc
+    .moveTo(120, sepY)
+    .lineTo(width - 120, sepY)
+    .lineWidth(1)
+    .strokeColor("#888")
+    .stroke();
 
   // Short body line
   doc
@@ -501,7 +577,9 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     .fontSize(15)
     .fillColor("#111")
     .text(
-      `Successfully completed participation in the program organized by ${event.organizer?.name || "the organizer"}.`,
+      `Successfully completed participation in the program organized by ${
+        event.organizer?.name || "the organizer"
+      }.`,
       100,
       undefined,
       { align: "center", width: width - 200 }
@@ -510,7 +588,9 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
   // QR (top-left, small)
   try {
     const { default: QRCode } = await import("qrcode");
-    const payload = `${req.protocol}://${req.get("host")}/verify-certificate?e=${event._id}&u=${userId}`;
+    const payload = `${req.protocol}://${req.get(
+      "host"
+    )}/verify-certificate?e=${event._id}&u=${userId}`;
     const dataURL = await QRCode.toDataURL(payload, {
       margin: 0,
       width: 90,
@@ -543,9 +623,13 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     );
 
   // 2) Organizer Signature line — nudged right a bit as well
-  const lineLeft = width - 340;  // was width - 360
+  const lineLeft = width - 340; // was width - 360
   const lineRight = width - 140; // was width - 160
-  doc.strokeColor("#999").moveTo(lineLeft, baseY).lineTo(lineRight, baseY).stroke();
+  doc
+    .strokeColor("#999")
+    .moveTo(lineLeft, baseY)
+    .lineTo(lineRight, baseY)
+    .stroke();
   doc
     .font("Helvetica-Oblique")
     .fontSize(11)
@@ -556,7 +640,11 @@ export const generateCertificate = catchAsyncError(async (req, res, next) => {
     });
 
   // Outer border
-  doc.lineWidth(1.2).strokeColor("#e5e7eb").rect(24, 24, width - 48, height - 48).stroke();
+  doc
+    .lineWidth(1.2)
+    .strokeColor("#e5e7eb")
+    .rect(24, 24, width - 48, height - 48)
+    .stroke();
 
   doc.end();
 });
@@ -585,7 +673,6 @@ export const getUpcomingEvents = catchAsyncError(async (req, res, next) => {
     events: upcomingEvents,
   });
 });
-
 
 export const markAttendance = catchAsyncError(async (req, res, next) => {
   const eventId = req.params.id;
@@ -695,7 +782,9 @@ export const updateAttendance = catchAsyncError(async (req, res, next) => {
 
 // GET gallery
 export const listEventGallery = catchAsyncError(async (req, res, next) => {
-  const event = await Event.findById(req.params.id).select("name endTime gallery");
+  const event = await Event.findById(req.params.id).select(
+    "name endTime gallery"
+  );
   if (!event) return next(new ErrorHandler("Event not found.", 404));
 
   // OPTIONAL: if you only want to show gallery after end:
@@ -705,7 +794,10 @@ export const listEventGallery = catchAsyncError(async (req, res, next) => {
 
   // Optional query: pagination
   const page = Math.max(1, parseInt(req.query.page || "1", 10));
-  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit || "24", 10)));
+  const limit = Math.min(
+    50,
+    Math.max(1, parseInt(req.query.limit || "24", 10))
+  );
   const start = (page - 1) * limit;
   const end = start + limit;
 
@@ -730,7 +822,12 @@ export const uploadEventPhotos = catchAsyncError(async (req, res, next) => {
 
   // Only after event is over
   if (new Date() < new Date(event.endTime)) {
-    return next(new ErrorHandler("Photos can only be uploaded after the event has ended.", 400));
+    return next(
+      new ErrorHandler(
+        "Photos can only be uploaded after the event has ended.",
+        400
+      )
+    );
   }
 
   // Expect Multer 'photos' field (array)
@@ -787,7 +884,9 @@ export const deleteEventPhoto = catchAsyncError(async (req, res, next) => {
 
 export const getRecommendedEvents = catchAsyncError(async (req, res, next) => {
   const user = await User.findById(req.user._id).select("preferences");
-  const prefs = (user?.preferences || []).map((s) => String(s).trim().toLowerCase());
+  const prefs = (user?.preferences || []).map((s) =>
+    String(s).trim().toLowerCase()
+  );
 
   const now = new Date();
   const limit = Math.min(Number(req.query.limit || 12), 50);
@@ -799,7 +898,9 @@ export const getRecommendedEvents = catchAsyncError(async (req, res, next) => {
       .sort({ "attendees.length": -1, startTime: 1 })
       .limit(limit)
       .populate("organizer", "name email");
-    return res.status(200).json({ success: true, count: fallback.length, events: fallback });
+    return res
+      .status(200)
+      .json({ success: true, count: fallback.length, events: fallback });
   }
 
   // Pull a candidate pool using the tags index
@@ -815,31 +916,39 @@ export const getRecommendedEvents = catchAsyncError(async (req, res, next) => {
   const userId = String(req.user._id);
   const list = includeRegistered
     ? candidates
-    : candidates.filter((e) => !(e.attendees || []).some((id) => String(id) === userId));
+    : candidates.filter(
+        (e) => !(e.attendees || []).some((id) => String(id) === userId)
+      );
 
   // Score: preference overlap, time proximity, popularity
   const prefSet = new Set(prefs);
-  const MS = 1000, H = 3600 * MS, D = 24 * H;
+  const MS = 1000,
+    H = 3600 * MS,
+    D = 24 * H;
 
   const scored = list.map((e) => {
     const start = new Date(e.startTime).getTime();
     const daysAway = Math.max(0, (start - now.getTime()) / D);
 
-    const overlap =
-      Array.isArray(e.tags) ? e.tags.reduce((n, t) => n + (prefSet.has(String(t)) ? 1 : 0), 0) : 0;
+    const overlap = Array.isArray(e.tags)
+      ? e.tags.reduce((n, t) => n + (prefSet.has(String(t)) ? 1 : 0), 0)
+      : 0;
 
     const popularity = Array.isArray(e.attendees) ? e.attendees.length : 0;
 
     // Tunable weights
     const score =
-      overlap * 100 +        // main driver
-      Math.max(0, 30 - daysAway * 3) +  // closer events get a small boost
+      overlap * 100 + // main driver
+      Math.max(0, 30 - daysAway * 3) + // closer events get a small boost
       Math.min(20, popularity); // small boost for “trending”
 
     return { score, e };
   });
 
-  scored.sort((a, b) => b.score - a.score || new Date(a.e.startTime) - new Date(b.e.startTime));
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || new Date(a.e.startTime) - new Date(b.e.startTime)
+  );
   const events = scored.slice(0, limit).map((x) => x.e);
 
   res.status(200).json({ success: true, count: events.length, events });
